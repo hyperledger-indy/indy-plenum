@@ -22,11 +22,22 @@ This document explains how the CI/CD workflows work for **indy-plenum** and how 
 **What it does:**
 1. Builds the base Docker image (rocksdb, ursa, indy-sdk)
 2. Builds the production Docker image
-3. Runs the full test suite (8 parallel plenum slices + 7 module tests)
+3. Runs the test suite
 
-**PR behavior:** Builds images locally (not pushed to GHCR). Tests run inside the production container.
+**Same-repo PR / push-to-main behavior:** images are pushed to GHCR (to
+`ghcr.io/<owner>/indy-plenum-base:latest` / `indy-plenum:latest` on push to
+`main`, to PR-scoped tags otherwise) and shared between jobs via the
+registry, so the full test matrix (8 parallel plenum slices + 7 module test
+jobs) runs against the pushed production image.
 
-**Push-to-main behavior:** Builds and pushes images to `ghcr.io/<owner>/indy-plenum-base:latest` and `ghcr.io/<owner>/indy-plenum:latest`.
+**Fork PR behavior:** GitHub forces `GITHUB_TOKEN` to read-only and withholds
+secrets for `pull_request` runs whose head repo isn't this one, so nothing
+is pushed to GHCR. Both images are instead built and chained together in a
+single job via the local Docker daemon, and the test suite runs with
+`docker run` against that locally-built image. This is a smoke test, not the
+full parallel matrix, and it doesn't benefit from the GHA layer cache the
+same-repo path gets — a maintainer pushing the branch to this repo (or
+merging it) triggers the full cached, matrixed run.
 
 ---
 
@@ -114,15 +125,28 @@ Images pushed to `ghcr.io/<owner>/`:
 
 ### What works automatically
 
-- **ci.yaml** — Docker image tags use `${{ github.repository_owner }}`, so they automatically point to your fork's GHCR
-- **release-start.yaml** — Creates version bump PRs
-- **release-publish.yaml** — Builds and pushes tagged images
+- **ci.yaml** — on `push`/`workflow_dispatch` in your own fork, or a PR whose
+  head is your own fork (not this repo), images are built, pushed to your
+  fork's GHCR (tags use `${{ github.repository_owner }}`), and tested with
+  the full matrix, same as in this repo
+- **release-start.yaml** — creates version bump PRs
+- **release-publish.yaml** — builds and pushes tagged images
+
+### What doesn't work: PRs opened from your fork against this repo
+
+GitHub forces `GITHUB_TOKEN` to read-only and withholds all secrets for any
+`pull_request` run whose head repository differs from the base repository —
+this is a platform-level restriction, not something this repo's workflow
+permissions can override. So a PR from your fork into
+`hyperledger-indy/indy-plenum` can't push images to this repo's GHCR; `ci.yaml`
+detects that case and falls back to a single-job local build + `docker run`
+smoke test instead of the full matrix (see **ci.yaml** above).
 
 ### Required secrets
 
 | Secret | Purpose |
 |--------|---------|
-| `GITHUB_TOKEN` | Login to ghcr.io (automatic) |
+| `GITHUB_TOKEN` | Login to ghcr.io (automatic, same-repo events only) |
 | `GITHUB_TOKEN` | Create PRs and releases (automatic) |
 
 ### Building locally
