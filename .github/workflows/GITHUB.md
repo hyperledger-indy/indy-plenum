@@ -7,7 +7,7 @@ This document explains how the CI/CD workflows work for **indy-plenum** and how 
 | Task | How |
 |------|-----|
 | Run tests on a PR | Open any PR — tests run automatically |
-| Build Docker images on push | Push to `main` (Docker images are built and pushed to GHCR) |
+| Build Docker images on push | Push to `main` (the production image is built, tested, then pushed to GHCR) |
 | Start a release | Push a tag matching `setRelease-v**` |
 | See all workflow runs | Go to the **Actions** tab in GitHub |
 
@@ -20,24 +20,25 @@ This document explains how the CI/CD workflows work for **indy-plenum** and how 
 **Triggers:** All PRs, pushes to `main`
 
 **What it does:**
-1. Builds the base Docker image (rocksdb, ursa, indy-sdk)
-2. Builds the production Docker image
-3. Runs the test suite
+1. `build` — builds the base image (rocksdb, ursa, indy-sdk) and the
+   production image on top of it, both with plain `docker build` in one job
+   (no registry involved), then saves the production image and uploads it
+   as a workflow artifact
+2. `test` — calls `test.yaml`, which downloads that artifact in each test
+   job and runs the suite against it with `docker run`
+3. `publish` — only for same-repo events (push to `main`, or a PR whose head
+   is this repo, not a fork); downloads the *same* artifact the test job
+   just verified, tags it, and pushes it to GHCR (`ghcr.io/<owner>/indy-plenum`,
+   plus `:latest` on push to `main`)
 
-**Same-repo PR / push-to-main behavior:** images are pushed to GHCR (to
-`ghcr.io/<owner>/indy-plenum-base:latest` / `indy-plenum:latest` on push to
-`main`, to PR-scoped tags otherwise) and shared between jobs via the
-registry, so the full test matrix (8 parallel plenum slices + 7 module test
-jobs) runs against the pushed production image.
+Nothing is pushed to GHCR until after the tests for that exact image have
+passed, and the build/test path is identical for every event — a fork's
+`pull_request` run goes through the same `build` → `test` steps as a
+same-repo push, it just skips `publish` (see **Forking** below).
 
-**Fork PR behavior:** GitHub forces `GITHUB_TOKEN` to read-only and withholds
-secrets for `pull_request` runs whose head repo isn't this one, so nothing
-is pushed to GHCR. Both images are instead built and chained together in a
-single job via the local Docker daemon, and the test suite runs with
-`docker run` against that locally-built image. This is a smoke test, not the
-full parallel matrix, and it doesn't benefit from the GHA layer cache the
-same-repo path gets — a maintainer pushing the branch to this repo (or
-merging it) triggers the full cached, matrixed run.
+Because nothing is shared via a registry, this doesn't use the GHA layer
+cache: every run recompiles rocksdb/ursa/indy-sdk from scratch in `build`
+(it's the slow part, typically 20+ minutes).
 
 ---
 
@@ -58,18 +59,34 @@ merging it) triggers the full cached, matrixed run.
 
 **What it does:**
 1. Parses version from the commit message
-2. Builds and pushes Docker images with version tags (e.g., `ghcr.io/<org>/indy-plenum:v1.13.2`)
+2. Builds and pushes Docker images (including `indy-plenum-base`) with
+   version tags (e.g., `ghcr.io/<org>/indy-plenum:v1.13.2`)
 3. Creates a GitHub Release with auto-generated release notes
+
+This is the only workflow that publishes `indy-plenum-base` to GHCR — it's
+a standalone build independent of `ci.yaml`.
 
 ---
 
 ### test.yaml — Test Suite (shared)
 
-**Trigger:** Called by other workflows via `workflow_call`. Accepts `image_tag` as input.
+**Trigger:** Called by other workflows via `workflow_call`. Accepts
+`artifact_name` as input — the name of a workflow artifact (produced by
+`ci.yaml`'s `build` job via `docker save` + `actions/upload-artifact`)
+containing the production image as a `docker load`-able tar.
 
-**What it does:**
-- Runs `plenum` module tests split into 8 parallel slices
-- Runs tests for `common`, `crypto`, `ledger`, `state`, `storage`, `stp_core`, `stp_zmq` modules as separate jobs
+**What it does, per job:**
+- Downloads the artifact and `docker load`s it
+- Runs the test command via `docker create` + `docker start -a` (so it goes
+  through the image's `ENTRYPOINT`, same as `docker run`), then `docker cp`s
+  the container's `/app` out so the JUnit XML reports it wrote are visible
+  on the runner for `scacap/action-surefire-report`
+- `plenum` module tests split into 8 parallel slices
+- `common`, `crypto`, `ledger`, `state`, `storage`, `stp_core`, `stp_zmq`
+  tests as separate parallel jobs
+
+No job here ever needs registry access, so this runs identically whether
+the triggering event could push to GHCR or not.
 
 ---
 
@@ -111,13 +128,16 @@ Dockerfile.base
   Installs: rocksdb, ursa, indy-sdk (compiled from source)
 
 Dockerfile
-  FROM: indy-plenum-base
+  FROM: indy-plenum-base (built locally as indy-plenum-base:ci in ci.yaml)
   Installs: plenum source + test deps
 ```
 
 Images pushed to `ghcr.io/<owner>/`:
-- `indy-plenum-base` — native dependencies (rocksdb, ursa, indy-sdk)
-- `indy-plenum` — plenum Python package + test deps
+- `indy-plenum-base` — native dependencies (rocksdb, ursa, indy-sdk);
+  published only by `release-publish.yaml`
+- `indy-plenum` — plenum Python package + test deps; published by
+  `ci.yaml`'s `publish` job (same-repo events, after tests pass) and by
+  `release-publish.yaml` (tagged releases)
 
 ---
 
@@ -125,10 +145,11 @@ Images pushed to `ghcr.io/<owner>/`:
 
 ### What works automatically
 
-- **ci.yaml** — on `push`/`workflow_dispatch` in your own fork, or a PR whose
-  head is your own fork (not this repo), images are built, pushed to your
-  fork's GHCR (tags use `${{ github.repository_owner }}`), and tested with
-  the full matrix, same as in this repo
+- **ci.yaml** — `build` and `test` run the same way for every event,
+  including a `pull_request` from your fork against this repo, since they
+  never need registry access. `publish` runs (pushing to your fork's own
+  GHCR, using `${{ github.repository_owner }}`) for `push`/`workflow_dispatch`
+  events in your fork, or a PR whose head is your fork itself
 - **release-start.yaml** — creates version bump PRs
 - **release-publish.yaml** — builds and pushes tagged images
 
@@ -138,9 +159,9 @@ GitHub forces `GITHUB_TOKEN` to read-only and withholds all secrets for any
 `pull_request` run whose head repository differs from the base repository —
 this is a platform-level restriction, not something this repo's workflow
 permissions can override. So a PR from your fork into
-`hyperledger-indy/indy-plenum` can't push images to this repo's GHCR; `ci.yaml`
-detects that case and falls back to a single-job local build + `docker run`
-smoke test instead of the full matrix (see **ci.yaml** above).
+`hyperledger-indy/indy-plenum` can't push to this repo's GHCR; `ci.yaml`'s
+`publish` job is skipped for that case, but `build` and the full `test`
+matrix still run.
 
 ### Required secrets
 
@@ -153,14 +174,13 @@ smoke test instead of the full matrix (see **ci.yaml** above).
 
 ```bash
 # Build the base image (takes a while — compiles Rust dependencies)
-docker build -f Dockerfile.base -t ghcr.io/$(whoami)/indy-plenum-base:latest .
+docker build -f Dockerfile.base -t indy-plenum-base:local .
 
 # Build the production image
-docker build -f Dockerfile -t ghcr.io/$(whoami)/indy-plenum:latest .
+docker build -f Dockerfile --build-arg BASE_IMAGE=indy-plenum-base:local -t indy-plenum:local .
 
-# Run tests inside the container
-docker run --rm -v $(pwd):/app -w /app ghcr.io/$(whoami)/indy-plenum:latest \
-  python3 -m pytest -l -vv plenum
+# Run tests
+docker run --rm --shm-size=256m indy-plenum:local -m pytest -l -vv plenum
 ```
 
 ---
@@ -173,7 +193,7 @@ Check if your PR touches any `.py`, `Dockerfile*`, `.github/**`, or `bump_versio
 
 ### "Docker push fails with 403"
 
-The `GITHUB_TOKEN` may not have `write:packages` permission. Go to Settings → Actions → General → Workflow permissions and ensure "Read and write permissions" is selected.
+The `GITHUB_TOKEN` may not have `write:packages` permission. Go to Settings → Actions → General → Workflow permissions and ensure "Read and write permissions" is selected. If this is a PR from a fork, this is expected and not fixable — see **Forking** above.
 
 ### "Version bump PR wasn't created"
 
