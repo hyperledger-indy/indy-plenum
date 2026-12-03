@@ -21,8 +21,8 @@ jobs:
     outputs:
       should_push: ${{ steps.vars.outputs.should_push }}
       owner: ${{ steps.vars.outputs.owner }}
-      base_image_tag: ${{ steps.vars.outputs.base_image_tag }}
       image_tag: ${{ steps.vars.outputs.image_tag }}
+      artifact_name: ${{ steps.vars.outputs.artifact_name }}
     steps:
       - name: Set image variables
         id: vars
@@ -31,6 +31,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           COMMIT_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
           SAME_REPO: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         run: |
           owner=$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
@@ -40,107 +41,22 @@ jobs:
             tag="sha-$(echo "$COMMIT_SHA" | head -c 12)"
           fi
           echo "owner=${owner}" >> $GITHUB_OUTPUT
-          echo "base_image_tag=ghcr.io/${owner}/indy-plenum-base:${tag}" >> $GITHUB_OUTPUT
           echo "image_tag=ghcr.io/${owner}/indy-plenum:${tag}" >> $GITHUB_OUTPUT
+          echo "artifact_name=indy-plenum-image-${RUN_ID}" >> $GITHUB_OUTPUT
           echo "should_push=${SAME_REPO}" >> $GITHUB_OUTPUT
 
-  # Same-repo path (push to main, workflow_dispatch, or a PR whose head is this
-  # repo, not a fork): GITHUB_TOKEN has write:packages, so images are pushed to
-  # GHCR and shared between jobs via the registry, and the full test matrix
-  # runs against the pushed production image.
-  build-base:
-    name: Build Base Image
-    needs: [vars]
-    if: needs.vars.outputs.should_push == 'true'
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to ghcr.io
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build and push base image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Dockerfile.base
-          push: true
-          tags: |
-            ${{ needs.vars.outputs.base_image_tag }}
-            ${{ github.event_name == 'push' && format('ghcr.io/{0}/indy-plenum-base:latest', needs.vars.outputs.owner) || '' }}
-          cache-from: type=gha,scope=pr-${{ github.event.pull_request.number || 'main' }}
-          cache-to: type=gha,mode=max,scope=pr-${{ github.event.pull_request.number || 'main' }}
-
+  # Build both images in one job via plain `docker build`, so the production
+  # image's `FROM ${BASE_IMAGE}` resolves against the job's own local Docker
+  # daemon -- no registry round trip, and no secrets needed. This works the
+  # same way for every event, including a pull_request run from a fork,
+  # where GitHub forces GITHUB_TOKEN to read-only and withholds secrets.
+  #
+  # The built image is handed to the test job as a workflow artifact (not a
+  # registry push), so the test matrix doesn't need registry access either,
+  # and nothing gets pushed to GHCR until after it's tested (see `publish`).
   build:
-    name: Build Production Image
-    needs: [vars, build-base]
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      image_tag: ${{ steps.image.outputs.image_tag }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to ghcr.io
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build and push production image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          tags: |
-            ${{ needs.vars.outputs.image_tag }}
-            ${{ github.event_name == 'push' && format('ghcr.io/{0}/indy-plenum:latest', needs.vars.outputs.owner) || '' }}
-          build-args: BASE_IMAGE=${{ needs.vars.outputs.base_image_tag }}
-          cache-from: type=gha,scope=pr-${{ github.event.pull_request.number || 'main' }}
-          cache-to: type=gha,mode=max,scope=pr-${{ github.event.pull_request.number || 'main' }}
-
-      - name: Set image tag output
-        id: image
-        run: echo "image_tag=${{ needs.vars.outputs.image_tag }}" >> $GITHUB_OUTPUT
-
-  test:
-    name: Test Plenum
-    needs: [vars, build]
-    if: needs.vars.outputs.should_push == 'true'
-    uses: ./.github/workflows/test.yaml
-    with:
-      image_tag: ${{ needs.build.outputs.image_tag }}
-
-  # Fork PR path: GitHub forces GITHUB_TOKEN to read-only and withholds
-  # secrets for pull_request runs whose head repo differs from the base repo,
-  # so nothing can be pushed to GHCR here. Build and smoke-test everything in
-  # one job instead, chaining the base -> production image build through the
-  # job's local Docker daemon rather than a registry. This doesn't get the
-  # cross-run GHA layer cache (that requires the registry-backed path above),
-  # and it doesn't get the full parallel test matrix (that requires a
-  # pullable image for the `container:` jobs in test.yaml) -- a maintainer
-  # can push the branch to this repo (or merge it) to get both.
-  build-and-test-fork:
-    name: Build & Smoke Test (fork PR)
+    name: Build Images
     needs: [vars]
-    if: needs.vars.outputs.should_push != 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -148,13 +64,62 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build base image (local only)
-        run: docker build -f Dockerfile.base -t indy-plenum-base:local .
+      - name: Build base image
+        run: docker build -f Dockerfile.base -t indy-plenum-base:ci .
 
-      - name: Build production image (local only)
-        run: docker build -f Dockerfile --build-arg BASE_IMAGE=indy-plenum-base:local -t indy-plenum:local .
+      - name: Build production image
+        run: docker build -f Dockerfile --build-arg BASE_IMAGE=indy-plenum-base:ci -t indy-plenum:ci .
 
-      - name: Run test suite
+      - name: Save production image
+        run: docker save -o indy-plenum-ci-image.tar indy-plenum:ci
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.vars.outputs.artifact_name }}
+          path: indy-plenum-ci-image.tar
+          retention-days: 1
+
+  test:
+    name: Test Plenum
+    needs: [vars, build]
+    uses: ./.github/workflows/test.yaml
+    with:
+      artifact_name: ${{ needs.vars.outputs.artifact_name }}
+
+  # Only runs for same-repo events (push to main, workflow_dispatch, or a PR
+  # whose head is this repo) -- GitHub never grants write:packages to a
+  # pull_request run from a fork, so there's no way to push from there.
+  # Publishes the exact image the test job just verified, not a rebuild.
+  publish:
+    name: Publish Production Image
+    needs: [vars, build, test]
+    if: needs.vars.outputs.should_push == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download tested image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.vars.outputs.artifact_name }}
+
+      - name: Load tested image
+        run: docker load -i indy-plenum-ci-image.tar
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push production image
         run: |
-          docker run --rm --shm-size=256m indy-plenum:local \
-            -m pytest -l -vv plenum common crypto ledger state storage stp_core stp_zmq
+          docker tag indy-plenum:ci ${{ needs.vars.outputs.image_tag }}
+          docker push ${{ needs.vars.outputs.image_tag }}
+          if [ "${{ github.event_name }}" = "push" ]; then
+            docker tag indy-plenum:ci ghcr.io/${{ needs.vars.outputs.owner }}/indy-plenum:latest
+            docker push ghcr.io/${{ needs.vars.outputs.owner }}/indy-plenum:latest
+          fi
