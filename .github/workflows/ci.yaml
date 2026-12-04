@@ -123,3 +123,31 @@ jobs:
             docker tag indy-plenum:ci ghcr.io/${{ needs.vars.outputs.owner }}/indy-plenum:latest
             docker push ghcr.io/${{ needs.vars.outputs.owner }}/indy-plenum:latest
           fi
+
+  # main's branch protection requires a status check literally named
+  # "statusCheck" -- a holdover from the pre-Docker pipeline, which had a
+  # job by this exact name for that sole purpose. `needs: [publish]` would
+  # make this job itself skip (not just tolerate) a skipped `publish` by
+  # default, and GitHub does not treat a skipped required check as
+  # satisfying branch protection, so this uses `if: always()` and checks
+  # job results explicitly instead.
+  statusCheck:
+    name: statusCheck
+    needs: [vars, build, test, publish]
+    runs-on: ubuntu-22.04
+    if: always()
+    steps:
+      - name: Check required jobs succeeded
+        run: |
+          echo "vars: ${{ needs.vars.result }}"
+          echo "build: ${{ needs.build.result }}"
+          echo "test: ${{ needs.test.result }}"
+          echo "publish: ${{ needs.publish.result }}"
+          case "${{ needs.vars.result }}/${{ needs.build.result }}/${{ needs.test.result }}" in
+            success/success/success) ;;
+            *) echo "A required job did not succeed." && exit 1 ;;
+          esac
+          case "${{ needs.publish.result }}" in
+            success|skipped) ;;
+            *) echo "publish did not succeed (and wasn't just skipped for a fork PR)." && exit 1 ;;
+          esac

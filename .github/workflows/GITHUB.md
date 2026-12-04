@@ -30,6 +30,10 @@ This document explains how the CI/CD workflows work for **indy-plenum** and how 
    is this repo, not a fork); downloads the *same* artifact the test job
    just verified, tags it, and pushes it to GHCR (`ghcr.io/<owner>/indy-plenum`,
    plus `:latest` on push to `main`)
+4. `statusCheck` — a trailing job that only exists to be the single status
+   check `main`'s branch protection requires by that exact name. It's green
+   as long as `vars`/`build`/`test` succeeded and `publish` either succeeded
+   or was (intentionally) skipped.
 
 Nothing is pushed to GHCR until after the tests for that exact image have
 passed, and the build/test path is identical for every event — a fork's
