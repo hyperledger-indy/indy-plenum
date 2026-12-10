@@ -62,7 +62,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build base image
         run: docker build -f Dockerfile.base -t indy-plenum-base:ci .
@@ -74,7 +74,7 @@ jobs:
         run: docker save -o indy-plenum-ci-image.tar indy-plenum:ci
 
       - name: Upload image artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ needs.vars.outputs.artifact_name }}
           path: indy-plenum-ci-image.tar
@@ -101,7 +101,7 @@ jobs:
       packages: write
     steps:
       - name: Download tested image artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ${{ needs.vars.outputs.artifact_name }}
 
@@ -109,7 +109,7 @@ jobs:
         run: docker load -i indy-plenum-ci-image.tar
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
